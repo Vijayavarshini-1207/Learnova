@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+pydantic[email]
+python-jose[cryptography]
+passlib[bcrypt]
+bcrypt<4.1
+httpx
+google-auth
+psycopg2-binary   # or pymysql for MySQL
+python-multipart
+pypdf
+python-docx
