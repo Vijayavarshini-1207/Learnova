@@ -147,10 +147,14 @@ async def gemini(prompt: str = None, history: List[dict] = None, system: str = "
     body = {"contents": contents}
     if system: body["systemInstruction"] = {"parts": [{"text": system}]}
     if json_mode: body["generationConfig"] = {"responseMimeType": "application/json"}
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    async with httpx.AsyncClient(timeout=90) as c:
-        r = await c.post(url, params={"key": GEMINI_API_KEY}, json=body)
+    r = None
+    for model in dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-latest"]):  # falls back if a model is retired
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        async with httpx.AsyncClient(timeout=90) as c:
+            r = await c.post(url, params={"key": GEMINI_API_KEY}, json=body)
+        if r.status_code != 404: break
     if r.status_code != 200:
+        print("Gemini error", r.status_code, r.text[:300])
         raise HTTPException(502, "AI service error. Please try again.")
     try:
         text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -266,7 +270,8 @@ def google_login(b: GoogleIn, db: Session = Depends(get_db)):
     from google.auth.transport import requests as greq
     try:
         info = id_token.verify_oauth2_token(b.id_token, greq.Request(), GOOGLE_CLIENT_ID)
-    except Exception:
+    except Exception as e:
+        print("Google verify failed:", e)
         raise HTTPException(401, "Google sign-in failed")
     u = db.query(User).filter_by(email=info["email"].lower()).first()
     if not u:
@@ -597,6 +602,7 @@ async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = 
                 async with c.stream("POST", url, params={"key": GEMINI_API_KEY, "alt": "sse"},
                                     json={"contents": history, "systemInstruction": {"parts": [{"text": TUTOR_SYSTEM}]}}) as r:
                     if r.status_code != 200:
+                        print("Gemini stream error", r.status_code, (await r.aread())[:300])
                         yield _sse({"error": "AI service error. Please try again."}); return
                     async for line in r.aiter_lines():
                         if not line.startswith("data: "): continue
