@@ -145,6 +145,17 @@ def log(db, uid, type_, module="", minutes=0, **meta):
 GEMINI_MODELS = list(dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]))
 RETRY_CODES = (404, 429, 500, 503)
 
+AI_DAILY_LIMIT = int(os.getenv("AI_DAILY_LIMIT", "40"))
+AI_TYPES = ("summary", "quiz_generated", "concept", "plan", "chat")
+
+def ai_used_today(db, uid):
+    start = dt.datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    return db.query(func.count(Activity.id)).filter(Activity.user_id == uid, Activity.type.in_(AI_TYPES), Activity.created_at >= start).scalar() or 0
+
+def check_quota(db, u):
+    if ai_used_today(db, u.id) >= AI_DAILY_LIMIT:
+        raise HTTPException(429, f"You've reached today's limit of {AI_DAILY_LIMIT} AI requests. It resets at midnight UTC.")
+
 _model_cache = {"t": 0.0, "models": []}
 
 async def candidate_models():
@@ -389,6 +400,7 @@ MODE_PROMPTS = {
 
 @app.post("/ai/summarize", dependencies=[Depends(RL_AI)])
 async def summarize(b: SummarizeIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_quota(db, u)
     src = b.text.strip() or b.topic.strip()
     if not src: raise HTTPException(422, "Provide text or a topic")
     intro = "Study material:" if b.text.strip() else "Subject/topic (use your knowledge):"
@@ -398,6 +410,7 @@ async def summarize(b: SummarizeIn, u: User = Depends(current_user), db: Session
 
 @app.post("/ai/quiz", dependencies=[Depends(RL_AI)])
 async def make_quiz(b: QuizIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_quota(db, u)
     src = b.source_text.strip() or b.topic.strip()
     if not src: raise HTTPException(422, "Provide notes or a topic")
     prompt = (f"Create a {b.difficulty} quiz of exactly {b.count} questions. Subject: {b.subject or 'general'}. "
@@ -410,6 +423,7 @@ async def make_quiz(b: QuizIn, u: User = Depends(current_user), db: Session = De
 
 @app.post("/ai/explain", dependencies=[Depends(RL_AI)])
 async def explain(b: ExplainIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_quota(db, u)
     styles = {"simple": "in simple English", "step_by_step": "step by step", "examples": "with real-world examples",
               "key_points": "as key points", "terminology": "focusing on explaining difficult terminology",
               "pros_cons": "including advantages and disadvantages", "practice": "followed by 5 practice questions"}
@@ -422,6 +436,7 @@ async def explain(b: ExplainIn, u: User = Depends(current_user), db: Session = D
 
 @app.post("/ai/plan", dependencies=[Depends(RL_AI)])
 async def plan(b: PlanIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_quota(db, u)
     p = (f"Create a {b.horizon} study plan. Daily hours: {b.daily_hours}. Goals: {b.goals or 'none'}. "
          f"Today is {dt.date.today()}. Subjects: {json.dumps(b.subjects)}. Give weak subjects more time, include "
          "revision sessions before exams and short breaks.\n"
@@ -435,6 +450,7 @@ async def plan(b: PlanIn, u: User = Depends(current_user), db: Session = Depends
 # ----- chat -----
 @app.post("/chat", dependencies=[Depends(RL_AI)])
 async def chat(b: ChatIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_quota(db, u)
     if b.conversation_id:
         conv = db.query(Conversation).filter_by(id=b.conversation_id, user_id=u.id).first()
         if not conv: raise HTTPException(404, "Conversation not found")
@@ -633,6 +649,7 @@ def _sse(d): return f"data: {json.dumps(d)}\n\n"
 
 @app.post("/chat/stream", dependencies=[Depends(RL_AI)])
 async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_quota(db, u)
     if b.conversation_id:
         conv = db.query(Conversation).filter_by(id=b.conversation_id, user_id=u.id).first()
         if not conv: raise HTTPException(404, "Conversation not found")
@@ -677,3 +694,33 @@ async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = 
                 s2.add(Activity(user_id=uid, type="chat", module="chat", minutes=0, meta={})); s2.commit()
             finally: s2.close()
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ----- usage, data export, account deletion -----
+@app.get("/me/usage")
+def my_usage(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    return {"used": ai_used_today(db, u.id), "limit": AI_DAILY_LIMIT}
+
+@app.get("/me/export")
+def export_me(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    convs = db.query(Conversation).filter_by(user_id=u.id).all()
+    return {
+        "profile": user_out(u),
+        "library": [{"kind": i.kind, "title": i.title, "subject": i.subject, "content": i.content, "created_at": str(i.created_at)} for i in db.query(Item).filter_by(user_id=u.id)],
+        "chats": [{"title": c.title, "messages": [{"role": m.role, "text": m.text} for m in db.query(Message).filter_by(conversation_id=c.id).order_by(Message.id)]} for c in convs],
+        "activity": [{"type": a.type, "module": a.module, "minutes": a.minutes, "at": str(a.created_at)} for a in db.query(Activity).filter_by(user_id=u.id)],
+    }
+
+class DeleteIn(BaseModel):
+    confirm: str
+
+@app.delete("/me")
+def delete_me(b: DeleteIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if b.confirm != "DELETE": raise HTTPException(400, "Type DELETE to confirm")
+    cids = [c.id for c in db.query(Conversation).filter_by(user_id=u.id)]
+    if cids: db.query(Message).filter(Message.conversation_id.in_(cids)).delete(synchronize_session=False)
+    db.query(Conversation).filter_by(user_id=u.id).delete()
+    db.query(Item).filter_by(user_id=u.id).delete()
+    db.query(Activity).filter_by(user_id=u.id).delete()
+    db.delete(u); db.commit()
+    return {"ok": True}
