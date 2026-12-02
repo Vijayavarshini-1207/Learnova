@@ -52,3 +52,20 @@ def test_monthly_report_shape():
     r = client.get("/analytics/monthly?year=2026&month=11", headers=h).json()
     assert len(r["daily"]) == 30 and "current" in r and "previous" in r
     assert client.get("/analytics/monthly?year=2026&month=13", headers=h).status_code == 422
+
+
+def test_daily_ai_limit(monkeypatch):
+    async def fake(*a, **k): return "ok"
+    monkeypatch.setattr(main, "gemini", fake)
+    monkeypatch.setattr(main, "AI_DAILY_LIMIT", 1)
+    h = signup("limit@example.com")
+    body = {"text": "x", "mode": "short"}
+    assert client.post("/ai/summarize", headers=h, json=body).status_code == 200
+    assert client.post("/ai/summarize", headers=h, json=body).status_code == 429
+
+def test_delete_account_removes_data():
+    h = signup("gone@example.com")
+    client.post("/library", headers=h, json={"kind": "summary", "title": "T", "content": {}})
+    assert client.request("DELETE", "/me", headers=h, json={"confirm": "nope"}).status_code == 400
+    assert client.request("DELETE", "/me", headers=h, json={"confirm": "DELETE"}).status_code == 200
+    assert client.get("/me", headers=h).status_code == 401
