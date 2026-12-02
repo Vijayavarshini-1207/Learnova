@@ -166,20 +166,23 @@ async def candidate_models():
         pass
     ver = lambda n: float((re.search(r"(\d+(?:\.\d+)?)", n) or [0, 0])[1])
     found.sort(key=lambda n: (-ver(n), "lite" in n, "preview" in n, n))
-    models = list(dict.fromkeys([GEMINI_MODEL] + found[:4] + ["gemini-flash-latest"] + GEMINI_MODELS))
+    models = list(dict.fromkeys([GEMINI_MODEL] + found[:8] + ["gemini-flash-latest"] + GEMINI_MODELS))
     # remember the answer for an hour (or 5 minutes if discovery failed) so we never block requests on it again
     _model_cache.update(t=time.time() if found else time.time() - 3300, models=models)
     print("Gemini candidate models:", models)
     return models
 
-async def gemini(prompt: str = None, history: List[dict] = None, system: str = "", json_mode=False):
+async def gemini(prompt: str = None, history: List[dict] = None, system: str = "", json_mode=False, fast=True):
     contents = history or [{"role": "user", "parts": [{"text": prompt}]}]
     body = {"contents": contents}
     if system: body["systemInstruction"] = {"parts": [{"text": system}]}
     if json_mode: body["generationConfig"] = {"responseMimeType": "application/json"}
     import asyncio
     r = None
-    models = (await candidate_models())[:4]
+    models = await candidate_models()
+    if fast:  # lite models answer much faster; fall back to the full models if they are unavailable
+        models = [m for m in models if "lite" in m] + [m for m in models if "lite" not in m]
+    models = models[:4]
     deadline = time.time() + 55
     for attempt in range(2):
         for model in models:
@@ -187,7 +190,8 @@ async def gemini(prompt: str = None, history: List[dict] = None, system: str = "
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
                 async with httpx.AsyncClient(timeout=45) as c:
-                    r = await c.post(url, params={"key": GEMINI_API_KEY}, json=body)
+                    payload = body if "2.5" not in model else {**body, "generationConfig": {**body.get("generationConfig", {}), "thinkingConfig": {"thinkingBudget": 0}}}
+                    r = await c.post(url, params={"key": GEMINI_API_KEY}, json=payload)
             except httpx.HTTPError:
                 r = None; continue
             if r.status_code not in RETRY_CODES: break
