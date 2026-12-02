@@ -103,6 +103,14 @@ RL_AUTH = rate_limit("auth", 10, 60)
 RL_AI = rate_limit("ai", 30, 60)
 
 def send_email(to, subject, body):
+    key = os.getenv("BREVO_API_KEY")          # preferred: Brevo HTTPS API (works on free hosts)
+    if key:
+        r = httpx.post("https://api.brevo.com/v3/smtp/email", timeout=20,
+                       headers={"api-key": key, "accept": "application/json"},
+                       json={"sender": {"email": os.getenv("EMAIL_FROM", ""), "name": "Learnova"},
+                             "to": [{"email": to}], "subject": subject, "textContent": body})
+        if r.status_code >= 300: raise RuntimeError(f"Brevo error {r.status_code}: {r.text[:200]}")
+        return
     host = os.getenv("SMTP_HOST")
     if not host:
         print(f"[DEV email to {to}] {subject}\n{body}"); return
