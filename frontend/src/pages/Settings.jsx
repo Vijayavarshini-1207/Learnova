@@ -31,7 +31,7 @@ export default function Settings() {
       sessionStorage.removeItem('token');
 
       setTimeout(() => {
-        location.href = '/welcome';
+        location.href = '/login';
       }, 3000);
 
     } catch (e) {
