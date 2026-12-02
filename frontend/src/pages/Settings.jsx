@@ -1,13 +1,17 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api'
 import { useAuth } from '../auth'
-import { Btn, Card, Err, Field, Head } from '../ui'
+import { Btn, Card, Err, Field, Head, Bar } from '../ui'
 
 export default function Settings() {
   const { user, setUser, signOut } = useAuth()
   const [p, setP] = useState({ name: user.name, education_level: user.education_level || '', subjects: (user.preferred_subjects || []).join(', '), avatar_url: user.avatar_url || '' })
   const [s, setS] = useState({ theme: 'light', notify_email: true, notify_reminders: true, ...(user.settings || {}) })
   const [pw, setPw] = useState({ old_password: '', new_password: '' }), [msg, setMsg] = useState(''), [err, setErr] = useState('')
+  const [usage, setUsage] = useState(null), [del, setDel] = useState('')
+  useEffect(() => { api('/me/usage').then(setUsage).catch(() => {}) }, [])
+  async function exportData() { try { const d = await api('/me/export'); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' })); a.download = 'learnova-data.json'; a.click() } catch (e) { setErr(e.message) } }
+  async function deleteAccount() { if (!confirm('This permanently deletes your account and all your data. Continue?')) return; try { await api('/me', { method: 'DELETE', body: { confirm: del } }); localStorage.removeItem('token'); sessionStorage.removeItem('token'); location.href = '/welcome' } catch (e) { setErr(e.message) } }
   const flash = m => { setMsg(m); setErr(''); setTimeout(() => setMsg(''), 3000) }
   async function saveProfile(extra = {}) {
     try { setUser(await api('/me', { method: 'PUT', body: { name: p.name, education_level: p.education_level, preferred_subjects: p.subjects.split(',').map(x => x.trim()).filter(Boolean), avatar_url: p.avatar_url, settings: s, ...extra } })); flash('Saved.') } catch (e) { setErr(e.message) }
@@ -16,7 +20,7 @@ export default function Settings() {
     const r = new FileReader(); r.onload = () => setP({ ...p, avatar_url: r.result }); r.readAsDataURL(f) }
   async function changePw() { try { await api('/me/password', { method: 'POST', body: pw }); setPw({ old_password: '', new_password: '' }); flash('Password changed.') } catch (e) { setErr(e.message) } }
   return (
-    <div className="max-w-3xl space-y-6"><Head title="Profile & Settings" /><Err msg={err} />{msg && <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm text-indigo-800">{msg}</div>}
+    <div className="max-w-3xl space-y-6"><Head title="Profile & Settings" /><Err msg={err} />{msg && <div className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-sm text-teal-800">{msg}</div>}
       <Card className="space-y-4"><h2 className="font-semibold">Profile</h2>
         <div className="flex items-center gap-4">{p.avatar_url ? <img src={p.avatar_url} className="h-16 w-16 rounded-full object-cover" /> : <div className="flex h-16 w-16 items-center justify-center rounded-full bg-brand text-xl font-bold text-white">{p.name[0]?.toUpperCase()}</div>}
           <label className="btn btn-ghost cursor-pointer">Change photo<input type="file" accept="image/*" hidden onChange={pickImage} /></label></div>
@@ -33,5 +37,10 @@ export default function Settings() {
         <div className="grid gap-4 sm:grid-cols-2"><Field label="Current password"><input type="password" className="input" value={pw.old_password} onChange={e => setPw({ ...pw, old_password: e.target.value })} /></Field>
           <Field label="New password (8+ chars)"><input type="password" className="input" value={pw.new_password} onChange={e => setPw({ ...pw, new_password: e.target.value })} /></Field></div>
         <Btn onClick={changePw} disabled={pw.new_password.length < 8 || !pw.old_password}>Update password</Btn></Card>
+      <Card className="space-y-4"><h2 className="font-semibold">Your data</h2>
+        {usage && <div><div className="mb-1 flex justify-between text-sm"><span>AI requests today</span><span>{usage.used} / {usage.limit}</span></div><Bar pct={usage.used / usage.limit * 100} /></div>}
+        <Btn variant="ghost" onClick={exportData}>Download my data</Btn>
+        <div className="border-t border-slate-100 pt-4"><h3 className="text-sm font-medium text-red-600">Delete account</h3><p className="text-xs text-brand-muted">Permanently removes your profile, library, chats and activity.</p>
+          <div className="mt-2 flex flex-wrap gap-2"><input className="input max-w-xs" placeholder="Type DELETE to confirm" value={del} onChange={e => setDel(e.target.value)} /><Btn variant="danger" disabled={del !== 'DELETE'} onClick={deleteAccount}>Delete account</Btn></div></div></Card>
       <Btn variant="danger" onClick={signOut}>Log out</Btn></div>)
 }
