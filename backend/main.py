@@ -230,6 +230,9 @@ app = FastAPI(title="Learnova API")
 app.add_middleware(CORSMiddleware, allow_origins=[FRONTEND_ORIGIN], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+def root(): return {"name": "Learnova API", "docs": "/docs", "health": "/health"}
+
 @app.get("/health")
 def health(): return {"ok": True}
 
