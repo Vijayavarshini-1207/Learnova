@@ -154,7 +154,7 @@ async def candidate_models():
         return _model_cache["models"]
     found = []
     try:
-        async with httpx.AsyncClient(timeout=20) as c:
+        async with httpx.AsyncClient(timeout=8) as c:
             r = await c.get("https://generativelanguage.googleapis.com/v1beta/models", params={"key": GEMINI_API_KEY, "pageSize": 200})
         if r.status_code == 200:
             for m in r.json().get("models", []):
@@ -167,8 +167,8 @@ async def candidate_models():
     ver = lambda n: float((re.search(r"(\d+(?:\.\d+)?)", n) or [0, 0])[1])
     found.sort(key=lambda n: (-ver(n), "lite" in n, "preview" in n, n))
     models = list(dict.fromkeys([GEMINI_MODEL] + found[:4] + ["gemini-flash-latest"] + GEMINI_MODELS))
-    if found:
-        _model_cache.update(t=time.time(), models=models)
+    # remember the answer for an hour (or 5 minutes if discovery failed) so we never block requests on it again
+    _model_cache.update(t=time.time() if found else time.time() - 3300, models=models)
     print("Gemini candidate models:", models)
     return models
 
@@ -179,12 +179,14 @@ async def gemini(prompt: str = None, history: List[dict] = None, system: str = "
     if json_mode: body["generationConfig"] = {"responseMimeType": "application/json"}
     import asyncio
     r = None
-    models = await candidate_models()
-    for attempt in range(3):
+    models = (await candidate_models())[:4]
+    deadline = time.time() + 55
+    for attempt in range(2):
         for model in models:
+            if time.time() > deadline: break
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
-                async with httpx.AsyncClient(timeout=90) as c:
+                async with httpx.AsyncClient(timeout=45) as c:
                     r = await c.post(url, params={"key": GEMINI_API_KEY}, json=body)
             except httpx.HTTPError:
                 r = None; continue
@@ -641,9 +643,9 @@ async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = 
         yield _sse({"cid": cid})
         full = ""
         try:
-            async with httpx.AsyncClient(timeout=120) as c:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as c:
                 ok = False
-                models = await candidate_models()
+                models = (await candidate_models())[:4]
                 for model in models:
                     u = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
                     async with c.stream("POST", u, params={"key": GEMINI_API_KEY, "alt": "sse"},
