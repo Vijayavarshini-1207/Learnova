@@ -142,20 +142,35 @@ def current_user(cred: HTTPAuthorizationCredentials = Depends(bearer), db: Sessi
 def log(db, uid, type_, module="", minutes=0, **meta):
     db.add(Activity(user_id=uid, type=type_, module=module, minutes=minutes, meta=meta)); db.commit()
 
+GEMINI_MODELS = list(dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]))
+RETRY_CODES = (404, 429, 500, 503)
+
 async def gemini(prompt: str = None, history: List[dict] = None, system: str = "", json_mode=False):
     contents = history or [{"role": "user", "parts": [{"text": prompt}]}]
     body = {"contents": contents}
     if system: body["systemInstruction"] = {"parts": [{"text": system}]}
     if json_mode: body["generationConfig"] = {"responseMimeType": "application/json"}
+    import asyncio
     r = None
-    for model in dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-latest"]):  # falls back if a model is retired
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        async with httpx.AsyncClient(timeout=90) as c:
-            r = await c.post(url, params={"key": GEMINI_API_KEY}, json=body)
-        if r.status_code != 404: break
+    for attempt in range(3):
+        for model in GEMINI_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                async with httpx.AsyncClient(timeout=90) as c:
+                    r = await c.post(url, params={"key": GEMINI_API_KEY}, json=body)
+            except httpx.HTTPError:
+                r = None; continue
+            if r.status_code not in RETRY_CODES: break
+            print("Gemini retry", model, r.status_code)
+        else:
+            await asyncio.sleep(2 * (attempt + 1)); continue
+        break
+    if r is None:
+        raise HTTPException(502, "Cannot reach the AI service. Please try again.")
     if r.status_code != 200:
         print("Gemini error", r.status_code, r.text[:300])
-        raise HTTPException(502, "AI service error. Please try again.")
+        busy = r.status_code in RETRY_CODES
+        raise HTTPException(503 if busy else 502, "The AI is busy right now. Please try again in a moment." if busy else "AI service error. Please try again.")
     try:
         text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
     except (KeyError, IndexError):
@@ -599,16 +614,25 @@ async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = 
         full = ""
         try:
             async with httpx.AsyncClient(timeout=120) as c:
-                async with c.stream("POST", url, params={"key": GEMINI_API_KEY, "alt": "sse"},
-                                    json={"contents": history, "systemInstruction": {"parts": [{"text": TUTOR_SYSTEM}]}}) as r:
-                    if r.status_code != 200:
-                        print("Gemini stream error", r.status_code, (await r.aread())[:300])
-                        yield _sse({"error": "AI service error. Please try again."}); return
-                    async for line in r.aiter_lines():
-                        if not line.startswith("data: "): continue
-                        try: t = json.loads(line[6:])["candidates"][0]["content"]["parts"][0]["text"]
-                        except (KeyError, IndexError, json.JSONDecodeError): continue
-                        full += t; yield _sse({"t": t})
+                ok = False
+                for model in GEMINI_MODELS:
+                    u = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
+                    async with c.stream("POST", u, params={"key": GEMINI_API_KEY, "alt": "sse"},
+                                        json={"contents": history, "systemInstruction": {"parts": [{"text": TUTOR_SYSTEM}]}}) as r:
+                        if r.status_code in RETRY_CODES:
+                            print("Gemini stream retry", model, r.status_code); continue
+                        if r.status_code != 200:
+                            print("Gemini stream error", r.status_code, (await r.aread())[:300])
+                            yield _sse({"error": "AI service error. Please try again."}); return
+                        ok = True
+                        async for line in r.aiter_lines():
+                            if not line.startswith("data: "): continue
+                            try: t = json.loads(line[6:])["candidates"][0]["content"]["parts"][0]["text"]
+                            except (KeyError, IndexError, json.JSONDecodeError): continue
+                            full += t; yield _sse({"t": t})
+                    break
+                if not ok:
+                    yield _sse({"error": "The AI is busy right now. Please try again in a moment."}); return
         except httpx.HTTPError:
             yield _sse({"error": "Connection to the AI service failed."})
         if full:
