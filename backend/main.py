@@ -145,6 +145,33 @@ def log(db, uid, type_, module="", minutes=0, **meta):
 GEMINI_MODELS = list(dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]))
 RETRY_CODES = (404, 429, 500, 503)
 
+_model_cache = {"t": 0.0, "models": []}
+
+async def candidate_models():
+    """Ask Google which Flash models this key can use (cached 1h), newest first, so retired model names never break the app."""
+    import re
+    if _model_cache["models"] and time.time() - _model_cache["t"] < 3600:
+        return _model_cache["models"]
+    found = []
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.get("https://generativelanguage.googleapis.com/v1beta/models", params={"key": GEMINI_API_KEY, "pageSize": 200})
+        if r.status_code == 200:
+            for m in r.json().get("models", []):
+                n = m["name"].split("/")[-1]
+                if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in n \
+                        and not any(x in n for x in ("image", "tts", "live", "audio", "embedding", "robotics", "computer", "exp")):
+                    found.append(n)
+    except httpx.HTTPError:
+        pass
+    ver = lambda n: float((re.search(r"(\d+(?:\.\d+)?)", n) or [0, 0])[1])
+    found.sort(key=lambda n: (-ver(n), "lite" in n, "preview" in n, n))
+    models = list(dict.fromkeys([GEMINI_MODEL] + found[:4] + ["gemini-flash-latest"] + GEMINI_MODELS))
+    if found:
+        _model_cache.update(t=time.time(), models=models)
+    print("Gemini candidate models:", models)
+    return models
+
 async def gemini(prompt: str = None, history: List[dict] = None, system: str = "", json_mode=False):
     contents = history or [{"role": "user", "parts": [{"text": prompt}]}]
     body = {"contents": contents}
@@ -152,8 +179,9 @@ async def gemini(prompt: str = None, history: List[dict] = None, system: str = "
     if json_mode: body["generationConfig"] = {"responseMimeType": "application/json"}
     import asyncio
     r = None
+    models = await candidate_models()
     for attempt in range(3):
-        for model in GEMINI_MODELS:
+        for model in models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
                 async with httpx.AsyncClient(timeout=90) as c:
@@ -615,7 +643,8 @@ async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = 
         try:
             async with httpx.AsyncClient(timeout=120) as c:
                 ok = False
-                for model in GEMINI_MODELS:
+                models = await candidate_models()
+                for model in models:
                     u = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
                     async with c.stream("POST", u, params={"key": GEMINI_API_KEY, "alt": "sse"},
                                         json={"contents": history, "systemInstruction": {"parts": [{"text": TUTOR_SYSTEM}]}}) as r:
