@@ -11,3 +11,6 @@ psycopg2-binary   # or pymysql for MySQL
 python-multipart
 pypdf
 python-docx
+python-dotenv
+sentry-sdk[fastapi]
+requests
