@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import (create_engine, Column, Integer, String, Text, DateTime,
-                        ForeignKey, JSON, func)
+                        ForeignKey, JSON, Boolean, func)
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from passlib.context import CryptContext
 from jose import jwt, JWTError
@@ -27,6 +27,9 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
 TOKEN_HOURS = int(os.getenv("TOKEN_HOURS", "24"))
+if os.getenv("SENTRY_DSN"):  # optional error tracking
+    import sentry_sdk
+    sentry_sdk.init(dsn=os.getenv("SENTRY_DSN"), traces_sample_rate=0.0, send_default_pii=False)
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
@@ -45,6 +48,7 @@ class User(Base):
     preferred_subjects = Column(JSON, default=list)
     avatar_url = Column(String(500), default="")
     settings = Column(JSON, default=dict)  # theme, notifications
+    email_verified = Column(Boolean, default=False)
     created_at = Column(DateTime, default=dt.datetime.utcnow)
 
 class Item(Base):  # summaries, quizzes, quiz results, explanations, study plans
@@ -82,7 +86,24 @@ class Activity(Base):
     meta = Column(JSON, default=dict)
     created_at = Column(DateTime, default=dt.datetime.utcnow, index=True)
 
+class Feedback(Base):
+    __tablename__ = "feedback"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, index=True)
+    email = Column(String(255))
+    page = Column(String(200), default="")
+    message = Column(Text)
+    created_at = Column(DateTime, default=dt.datetime.utcnow)
+
 Base.metadata.create_all(engine)
+
+def migrate():
+    """Adds new columns to an existing database (create_all only creates missing tables)."""
+    from sqlalchemy import inspect, text
+    if "email_verified" not in [c["name"] for c in inspect(engine).get_columns("users")]:
+        with engine.begin() as conn:  # people who registered before verification existed count as verified
+            conn.execute(text("ALTER TABLE users ADD COLUMN email_verified BOOLEAN DEFAULT TRUE"))
+migrate()
 
 TUTOR_SYSTEM = ("You are Learnova, a friendly academic tutor. Give accurate, step-by-step, student-friendly answers in Markdown. "
                 "Write maths in LaTeX ($...$ inline, $$...$$ for blocks) and put code in fenced blocks with the language name.")
@@ -120,6 +141,15 @@ def send_email(to, subject, body):
     with smtplib.SMTP(host, int(os.getenv("SMTP_PORT", "587"))) as srv:
         srv.starttls(); srv.login(os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASS", "")); srv.send_message(m)
 
+def verification_required():
+    v = os.getenv("REQUIRE_EMAIL_VERIFICATION", "auto").lower()
+    return v == "true" or (v == "auto" and bool(os.getenv("BREVO_API_KEY") or os.getenv("SMTP_HOST")))
+
+def send_verification(u):
+    exp = dt.datetime.utcnow() + dt.timedelta(hours=48)
+    token = jwt.encode({"sub": str(u.id), "purpose": "verify", "exp": exp}, JWT_SECRET, algorithm="HS256")
+    send_email(u.email, "Verify your Learnova email", f"Welcome to Learnova! Confirm your email by opening this link (valid for 48 hours):\n{FRONTEND_ORIGIN}/verify?token={token}\n\nIf you didn't sign up, ignore this email.")
+
 # ---------- helpers ----------
 def get_db():
     db = SessionLocal()
@@ -153,6 +183,8 @@ def ai_used_today(db, uid):
     return db.query(func.count(Activity.id)).filter(Activity.user_id == uid, Activity.type.in_(AI_TYPES), Activity.created_at >= start).scalar() or 0
 
 def check_quota(db, u):
+    if verification_required() and not u.email_verified:
+        raise HTTPException(403, "Please verify your email first. Check your inbox for the verification link.")
     if ai_used_today(db, u.id) >= AI_DAILY_LIMIT:
         raise HTTPException(429, f"You've reached today's limit of {AI_DAILY_LIMIT} AI requests. It resets at midnight UTC.")
 
@@ -306,15 +338,17 @@ def auth_response(user, db):
 
 def user_out(u: User):
     return {"id": u.id, "name": u.name, "email": u.email, "education_level": u.education_level,
-            "preferred_subjects": u.preferred_subjects or [], "avatar_url": u.avatar_url, "settings": u.settings or {}}
+            "preferred_subjects": u.preferred_subjects or [], "avatar_url": u.avatar_url, "settings": u.settings or {}, "email_verified": bool(u.email_verified)}
 
 # ----- auth -----
 @app.post("/auth/register", dependencies=[Depends(RL_AUTH)])
 def register(b: RegisterIn, db: Session = Depends(get_db)):
     if db.query(User).filter_by(email=b.email.lower()).first():
         raise HTTPException(409, "An account with this email already exists")
-    u = User(name=b.name.strip(), email=b.email.lower(), password_hash=pwd.hash(b.password))
+    u = User(name=b.name.strip(), email=b.email.lower(), password_hash=pwd.hash(b.password), email_verified=False)
     db.add(u); db.commit(); db.refresh(u)
+    try: send_verification(u)
+    except Exception as e: print("verification email failed:", e)
     return auth_response(u, db)
 
 @app.post("/auth/login", dependencies=[Depends(RL_AUTH)])
@@ -326,17 +360,21 @@ def login(b: LoginIn, db: Session = Depends(get_db)):
 
 @app.post("/auth/google", dependencies=[Depends(RL_AUTH)])
 def google_login(b: GoogleIn, db: Session = Depends(get_db)):
-    from google.oauth2 import id_token
-    from google.auth.transport import requests as greq
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(503, "Google sign-in is not configured on the server")
     try:
-        info = id_token.verify_oauth2_token(b.id_token, greq.Request(), GOOGLE_CLIENT_ID)
+        from google.oauth2 import id_token
+        from google.auth.transport import requests as greq
+        info = id_token.verify_oauth2_token(b.id_token, greq.Request(), GOOGLE_CLIENT_ID, clock_skew_in_seconds=10)
     except Exception as e:
-        print("Google verify failed:", e)
+        print("Google verify failed:", type(e).__name__, e)
         raise HTTPException(401, "Google sign-in failed")
     u = db.query(User).filter_by(email=info["email"].lower()).first()
     if not u:
-        u = User(name=info.get("name", "Student"), email=info["email"].lower(), avatar_url=info.get("picture", ""))
+        u = User(name=info.get("name", "Student"), email=info["email"].lower(), avatar_url=info.get("picture", ""), email_verified=True)
         db.add(u); db.commit(); db.refresh(u)
+    elif not u.email_verified:
+        u.email_verified = True; db.commit()
     return auth_response(u, db)
 
 @app.post("/auth/logout")
@@ -369,7 +407,7 @@ def reset_password(b: ResetIn, db: Session = Depends(get_db)):
     except Exception:
         raise HTTPException(400, "Reset link is invalid or expired")
     u = db.get(User, int(p["sub"]))
-    u.password_hash = pwd.hash(b.new_password); db.commit()
+    u.password_hash = pwd.hash(b.new_password); u.email_verified = True; db.commit()
     return {"ok": True}
 
 # ----- profile -----
@@ -723,4 +761,41 @@ def delete_me(b: DeleteIn, u: User = Depends(current_user), db: Session = Depend
     db.query(Item).filter_by(user_id=u.id).delete()
     db.query(Activity).filter_by(user_id=u.id).delete()
     db.delete(u); db.commit()
+    return {"ok": True}
+
+
+# ----- email verification endpoints -----
+class VerifyIn(BaseModel):
+    token: str
+
+@app.post("/auth/verify", dependencies=[Depends(RL_AUTH)])
+def verify_email(b: VerifyIn, db: Session = Depends(get_db)):
+    try:
+        p = jwt.decode(b.token, JWT_SECRET, algorithms=["HS256"]); assert p.get("purpose") == "verify"
+        u = db.get(User, int(p["sub"])); assert u
+    except Exception:
+        raise HTTPException(400, "This verification link is invalid or has expired")
+    u.email_verified = True; db.commit()
+    return {"ok": True}
+
+@app.post("/auth/resend-verification", dependencies=[Depends(RL_AUTH)])
+def resend_verification(u: User = Depends(current_user)):
+    if not u.email_verified:
+        try: send_verification(u)
+        except Exception as e:
+            print("verification email failed:", e); raise HTTPException(502, "Could not send the email. Please try again later.")
+    return {"ok": True}
+
+# ----- feedback -----
+class FeedbackIn(BaseModel):
+    message: str = Field(min_length=5, max_length=2000)
+    page: str = Field(default="", max_length=200)
+
+@app.post("/feedback", dependencies=[Depends(rate_limit("feedback", 5, 600))])
+def send_feedback(b: FeedbackIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    db.add(Feedback(user_id=u.id, email=u.email, page=b.page, message=b.message.strip())); db.commit()
+    to = os.getenv("FEEDBACK_TO")
+    if to:
+        try: send_email(to, "Learnova feedback from " + u.email, f"Page: {b.page}\n\n{b.message}")
+        except Exception as e: print("feedback email failed:", e)
     return {"ok": True}
