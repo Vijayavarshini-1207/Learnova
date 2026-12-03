@@ -721,10 +721,23 @@ async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = 
                             except (KeyError, IndexError, json.JSONDecodeError): continue
                             full += t; yield _sse({"t": t})
                     break
-                if not ok:
-                    yield _sse({"error": "The AI is busy right now. Please try again in a moment."}); return
-        except httpx.HTTPError:
-            yield _sse({"error": "Connection to the AI service failed."})
+                if not ok:  # streaming unavailable on every model: fall back to a normal (non-streamed) call
+                    try:
+                        full = await gemini(history=history, system=TUTOR_SYSTEM)
+                        yield _sse({"t": full})
+                    except HTTPException as e:
+                        yield _sse({"error": e.detail}); return
+        except httpx.HTTPError as e:
+            print("Gemini stream connection error:", type(e).__name__)
+            if not full:
+                try:
+                    full = await gemini(history=history, system=TUTOR_SYSTEM)
+                    yield _sse({"t": full})
+                except HTTPException as e2:
+                    yield _sse({"error": e2.detail})
+        except Exception as e:
+            print("chat stream failed:", type(e).__name__, e)
+            if not full: yield _sse({"error": "The chat hit an unexpected error. Please try again."})
         if full:
             s2 = SessionLocal()
             try:
