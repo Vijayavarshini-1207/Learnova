@@ -69,3 +69,31 @@ def test_delete_account_removes_data():
     assert client.request("DELETE", "/me", headers=h, json={"confirm": "nope"}).status_code == 400
     assert client.request("DELETE", "/me", headers=h, json={"confirm": "DELETE"}).status_code == 200
     assert client.get("/me", headers=h).status_code == 401
+
+
+def test_email_verification_flow(monkeypatch):
+    async def fake(*a, **k): return "ok"
+    monkeypatch.setattr(main, "gemini", fake)
+    monkeypatch.setenv("REQUIRE_EMAIL_VERIFICATION", "true")
+    monkeypatch.setattr(main, "send_email", lambda *a, **k: None)
+    r = client.post("/auth/register", json={"name": "V", "email": "v@example.com", "password": "password123"}).json()
+    h = {"Authorization": "Bearer " + r["token"]}
+    assert r["user"]["email_verified"] is False
+    assert client.post("/ai/summarize", headers=h, json={"text": "x", "mode": "short"}).status_code == 403
+    import datetime as dt
+    tok = main.jwt.encode({"sub": str(r["user"]["id"]), "purpose": "verify", "exp": dt.datetime.utcnow() + dt.timedelta(hours=1)}, main.JWT_SECRET, algorithm="HS256")
+    assert client.post("/auth/verify", json={"token": tok}).status_code == 200
+    assert client.post("/ai/summarize", headers=h, json={"text": "x", "mode": "short"}).status_code == 200
+    assert client.post("/auth/verify", json={"token": "garbage"}).status_code == 400
+
+def test_feedback_saved():
+    h = signup("fb@example.com")
+    assert client.post("/feedback", headers=h, json={"message": "Great app!", "page": "/"}).status_code == 200
+    assert client.post("/feedback", headers=h, json={"message": "no"}).status_code == 422
+
+
+def test_single_service_routes():
+    both = TestClient(main.server)
+    assert both.get("/health").json() == {"ok": True}
+    assert both.get("/api/health").json() == {"ok": True}
+    assert both.post("/api/auth/login", json={"email": "nobody@example.com", "password": "x"}).status_code == 401
