@@ -702,9 +702,10 @@ async def chat_stream(b: ChatIn, u: User = Depends(current_user), db: Session = 
         yield _sse({"cid": cid})
         full = ""
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as c:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as c:
                 ok = False
-                models = (await candidate_models())[:4]
+                models = await candidate_models()
+                models = ([m for m in models if "lite" in m] + [m for m in models if "lite" not in m])[:4]  # lite models answer fastest
                 for model in models:
                     u = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
                     async with c.stream("POST", u, params={"key": GEMINI_API_KEY, "alt": "sse"},
