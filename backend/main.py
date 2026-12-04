@@ -175,7 +175,7 @@ def log(db, uid, type_, module="", minutes=0, **meta):
 GEMINI_MODELS = list(dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]))
 RETRY_CODES = (404, 429, 500, 503)
 
-AI_DAILY_LIMIT = int(os.getenv("AI_DAILY_LIMIT", "40"))
+AI_DAILY_LIMIT = int(os.getenv("AI_DAILY_LIMIT", "100"))
 AI_TYPES = ("summary", "quiz_generated", "concept", "plan", "chat")
 
 def ai_used_today(db, uid):
@@ -814,6 +814,21 @@ def send_feedback(b: FeedbackIn, u: User = Depends(current_user), db: Session = 
         except Exception as e: print("feedback email failed:", e)
     return {"ok": True}
 
+
+# ----- public contact form (works without logging in) -----
+class ContactIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    email: EmailStr
+    message: str = Field(min_length=5, max_length=2000)
+
+@app.post("/contact", dependencies=[Depends(rate_limit("contact", 5, 600))])
+def contact(b: ContactIn, db: Session = Depends(get_db)):
+    db.add(Feedback(user_id=None, email=b.email.lower(), page=("contact: " + b.name)[:200], message=b.message.strip())); db.commit()
+    to = os.getenv("FEEDBACK_TO")
+    if to:
+        try: send_email(to, f"Learnova message from {b.name}", f"From: {b.name} <{b.email}>\n\n{b.message}")
+        except Exception as e: print("contact email failed:", e)
+    return {"ok": True}
 
 # ----- single-service deployment: serve the built website and mount the API under /api -----
 from pathlib import Path
