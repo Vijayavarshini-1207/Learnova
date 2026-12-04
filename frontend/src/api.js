@@ -1,4 +1,5 @@
-const BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+// Production (served by the backend): same address, API under /api. Local dev: set VITE_API_URL in frontend/.env
+const BASE = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:8000')
 export const getToken = () => localStorage.getItem('token') || sessionStorage.getItem('token')
 export async function api(path, { method = 'GET', body, form } = {}) {
   const headers = {}; const t = getToken()
