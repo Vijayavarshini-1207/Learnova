@@ -812,3 +812,27 @@ def send_feedback(b: FeedbackIn, u: User = Depends(current_user), db: Session = 
         try: send_email(to, "Learnova feedback from " + u.email, f"Page: {b.page}\n\n{b.message}")
         except Exception as e: print("feedback email failed:", e)
     return {"ok": True}
+
+
+# ----- single-service deployment: serve the built website and mount the API under /api -----
+from pathlib import Path
+from fastapi.responses import FileResponse
+
+DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+server = FastAPI(title="Learnova")
+server.mount("/api", app)          # the API (docs at /api/docs)
+
+@server.get("/health")
+def server_health(): return {"ok": True}
+
+if (DIST / "index.html").exists():
+    if (DIST / "assets").exists():
+        from fastapi.staticfiles import StaticFiles
+        server.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+
+    @server.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def spa(path: str):
+        f = (DIST / path).resolve()
+        if path and f.is_file() and DIST.resolve() in f.parents:
+            return FileResponse(f)
+        return FileResponse(DIST / "index.html", headers={"Cache-Control": "no-cache"})  # React handles the page route
